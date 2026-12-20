@@ -1,7 +1,12 @@
-# Design: in-progress marker (planned for 1.5.0)
+# Historical design: expiring in-progress marker
 
-Status: proposal, not implemented. Written 2026-09-19 after validating 1.3.0 in a
-production-like sandbox (nginx + php-fpm + Redis).
+Status: superseded by [persistent ownership with explicit reconciliation](../upgrading-ownership-and-scope.md).
+This historical proposal's finite marker TTL only moves the duplicate-execution
+boundary and is not the implemented guarantee. Its claim below that `Cache::add()`
+is universally atomic must not be used for an unlimited-TTL implementation. The
+current repository coordinates short state transitions with atomic locks.
+
+Written 2026-09-19 after validating 1.3.0 in a production-like sandbox (nginx + php-fpm + Redis).
 
 ## Problem
 

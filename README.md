@@ -67,24 +67,26 @@ The middleware sits in front of your protected routes and does five things:
    If the same key later arrives with a different payload, that is a client
    error, and the request is rejected with `422` instead of silently returning
    the wrong cached response.
-2. **Serializes concurrent duplicates with an atomic lock.** Two requests
-   carrying the same key at the same time cannot both run. The first takes the
-   lock and executes; the second gets `409 Conflict` with a `Retry-After`
-   header. The lock expires automatically, so a crashed worker never leaves a
-   key stuck.
+2. **Coordinates concurrent duplicates with locks and persistent ownership.**
+   The default repository records an owner before running the action. Other
+   requests get `409 Conflict` with `Retry-After`, even if a slow action outlives
+   its request lock. An abandoned owner remains blocked until an operator
+   reconciles the effect and explicitly cancels or completes that owner.
 3. **Replays the stored response.** The status code, body, and a configurable
    set of headers are returned on subsequent hits, without touching your
    controller, your queued jobs, or your database.
 4. **Leaves failures retryable.** Server errors (`5xx`) are never stored, so a
-   client can safely retry after a transient failure. Transient client errors
+   client can retry after a transient failure. The application must roll back
+   or deduplicate partial effects. Transient client errors
    (`408`, `425`, `429` by default) are treated the same way. Successes and
    other deterministic client errors are replayed.
 5. **Never turns a completed request into an error.** If the cache becomes
    unreachable *after* your controller ran, the fresh response is still
    returned: the failure is reported to your exception handler and an
-   `IdempotencyStorageFailed` event fires. Nothing was stored, so a retry of
-   that key executes again (at-least-once), which is the correct fallback —
-   the alternative would be a `500` for work that already succeeded.
+   `IdempotencyStorageFailed` event fires. The default repository retains
+   unresolved ownership after a failed response write, so retries stay blocked
+   instead of repeating an already executed effect. Legacy custom repositories
+   that implement only the original interface retain their at-least-once fallback.
 
 Everything lives in Laravel's cache, using the same atomic locks that
 `Cache::lock()` exposes. There are no migrations and no new tables.
@@ -142,14 +144,15 @@ return [
     // How long a response stays replayable, in seconds.
     'ttl' => (int) env('IDEMPOTENCY_TTL', 86400),
 
-    // Maximum time a request holds the lock for its key, in seconds. A request
-    // that runs longer than this may be executed twice by a concurrent retry.
+    // Maximum request lock duration. Default repository ownership remains
+    // pending even after this lock expires.
     'lock_timeout' => (int) env('IDEMPOTENCY_LOCK_TIMEOUT', 10),
 
     'max_key_length' => 255,
 
     // Scopes keys per authenticated user so callers don't collide.
     'scope_by_user' => true,
+    'scope_resolver' => null, // callable (Request): string|int|null, trusted tenant
 
     // Null replays everything < 500 and not in never_replay_status_codes; or
     // list explicit codes, e.g. [200, 201, 422], to replay only those.
@@ -346,9 +349,17 @@ any work, regardless of the global `require_key` setting. Set `require_key` to
 ### Lock timeout
 
 `lock_timeout` (or `IDEMPOTENCY_LOCK_TIMEOUT`) bounds how long a request may
-hold its key's lock. A request that runs longer than this may be executed
-twice by a concurrent retry that acquires the lock after it expires — size it
-comfortably above your slowest guarded request.
+hold its key's lock. The default repository keeps separate ownership without
+automatic expiry, so a slow operation stays protected after that lock expires.
+A crashed worker requires explicit reconciliation; age alone is not proof that
+an effect can safely run again. Custom repositories implementing only
+`IdempotencyRepository` keep their lock-only behavior and must size the lease
+above their slowest guarded request.
+
+Keys include the request origin. Applications selecting tenants outside the URL
+must configure `scope_resolver` using trusted tenant context after authentication
+and tenant authorization. Read the [upgrade guide](docs/upgrading-ownership-and-scope.md)
+before a rolling deployment: old unscoped keys are deliberately not replayed.
 
 ### Replay event
 
@@ -367,10 +378,11 @@ Event::listen(IdempotentReplay::class, function (IdempotentReplay $event) {
 ### Storage failure event
 
 `Webrek\Idempotency\Events\IdempotencyStorageFailed` is dispatched when the
-response could not be stored (`operation === 'put'`) or the key's lock could not
-be released (`operation === 'release'`) after the request already ran. The
-exception is also reported through your exception handler. Alert on this event:
-while it fires, retries are executing again instead of being replayed.
+response could not be stored (`operation === 'put'`), ownership could not be
+cancelled (`operation === 'cancel'`), or the request lock could not be released
+(`operation === 'release'`) after the action ran. The exception is also reported.
+Unresolved default ownership blocks retries until reconciled; legacy repositories
+may repeat the operation. Alert on this event.
 
 ```php
 Event::listen(IdempotencyStorageFailed::class, function (IdempotencyStorageFailed $event) {
@@ -388,6 +400,10 @@ Replays are only as durable as the store backing them. `array` is for testing;
 in production point `IDEMPOTENCY_STORE` at `redis` (or any shared, persistent
 store with atomic locks) so replays survive across web workers and deployments.
 A per-process store like `array` cannot coordinate locks across machines.
+Configure bounded cache-operation timeouts and avoid eviction of ownership records.
+Cache loss, an unreliable backend or effects outside an application transaction
+cannot provide an exactly-once guarantee. Use durable business-level uniqueness
+for operations that require it.
 
 ## Client guidance
 
