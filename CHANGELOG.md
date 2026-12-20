@@ -4,6 +4,16 @@ All notable changes to `webrek/laravel-idempotency` are documented here. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and the
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security and upgrade requirements
+- Namespace replay keys by origin and optional trusted tenant scope. Old unscoped entries are not reused; coordinate deployment using [the upgrade guide](docs/upgrading-ownership-and-scope.md).
+- Persist execution ownership in the default repository so an expired request lock does not permit a slow action to run twice. Abandoned owners require explicit reconciliation. Custom legacy repositories retain their original interface and behavior.
+
+### Fixed
+- Report cache response writes returning `false`, retaining unresolved default ownership after the action ran.
+- Reject completion/cancellation by stale owners and preserve the wait budget across lock and ownership waits.
+
 ## [1.4.0] - 2026-09-19
 
 ### Added

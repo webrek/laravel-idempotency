@@ -11,6 +11,7 @@ use Illuminate\Contracts\Translation\Translator;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Redirector;
 use InvalidArgumentException;
+use RuntimeException;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\File\UploadedFile;
 use Symfony\Component\HttpFoundation\Response;
@@ -18,6 +19,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 use Throwable;
 use Webrek\Idempotency\Contracts\IdempotencyRepository;
+use Webrek\Idempotency\Contracts\StatefulIdempotencyRepository;
 use Webrek\Idempotency\Events\IdempotencyStorageFailed;
 use Webrek\Idempotency\Events\IdempotentReplay;
 use Webrek\Idempotency\Exceptions\ConcurrentRequestException;
@@ -30,7 +32,9 @@ use Webrek\Idempotency\Support\FlashData;
 /**
  * Replays the original response for a repeated Idempotency-Key instead of
  * executing the request twice, and serialises concurrent requests that share
- * a key so the underlying action runs exactly once.
+ * a key. Persistent ownership prevents a slow action from being repeated merely
+ * because its request lock expired; application effects still need transactional
+ * uniqueness when retries after failures or cache loss must be safe.
  */
 class EnsureIdempotency
 {
@@ -82,6 +86,7 @@ class EnsureIdempotency
         }
 
         $lock = $this->repository->lock($cacheKey, $lockTimeout);
+        $waitDeadline = microtime(true) + max(0, (int) $this->config('wait_for_completion', 0));
 
         if (! $lock->get()) {
             $outcome = $this->awaitCompletion($cacheKey, $lock);
@@ -102,15 +107,93 @@ class EnsureIdempotency
                 return $this->replay($stored, $fingerprint, $request, $key);
             }
 
-            $response = $next($request);
+            $owner = null;
+            if ($this->repository instanceof StatefulIdempotencyRepository) {
+                try {
+                    $claim = $this->claimState($cacheKey, $fingerprint, $waitDeadline);
+                } catch (IdempotencyConflictException $e) {
+                    return $this->reject($e, $request);
+                }
+                if ($claim instanceof StoredResponse) {
+                    return $this->replay($claim, $fingerprint, $request, $key);
+                }
+                if ($claim === null) {
+                    return $this->reject(new ConcurrentRequestException, $request);
+                }
+                $owner = $claim;
+            }
+
+            try {
+                $response = $next($request);
+            } catch (Throwable $e) {
+                $this->cancelOwnedState($cacheKey, $owner, $request, $key);
+                throw $e;
+            }
 
             if ($this->isCacheable($response)) {
-                $this->store($cacheKey, $response, $fingerprint, $ttl, $request, $key);
+                if ($owner === null) {
+                    $this->store($cacheKey, $response, $fingerprint, $ttl, $request, $key);
+                } else {
+                    $this->completeOwnedState($cacheKey, $owner, $response, $fingerprint, $ttl, $request, $key);
+                }
+            } else {
+                $this->cancelOwnedState($cacheKey, $owner, $request, $key);
             }
 
             return $this->mark($response, replayed: false);
         } finally {
             $this->release($lock, $request, $key);
+        }
+    }
+
+    protected function claimState(string $cacheKey, string $fingerprint, float $deadline): string|StoredResponse|null
+    {
+        if (! $this->repository instanceof StatefulIdempotencyRepository) {
+            throw new \LogicException('Execution ownership requires a stateful repository.');
+        }
+        do {
+            if ($stored = $this->repository->get($cacheKey)) {
+                return $stored;
+            }
+            $pending = $this->repository->pending($cacheKey);
+            if ($pending !== null && ! hash_equals($pending->fingerprint, $fingerprint)) {
+                throw new IdempotencyConflictException;
+            }
+            if ($pending === null && ($owner = $this->repository->claim($cacheKey, $fingerprint)) !== null) {
+                return $owner;
+            }
+            if (microtime(true) >= $deadline) {
+                return null;
+            }
+            usleep(self::POLL_INTERVAL_MICROSECONDS);
+        } while (true);
+    }
+
+    protected function completeOwnedState(string $cacheKey, string $owner, Response $response, string $fingerprint, int $ttl, Request $request, string $key): void
+    {
+        try {
+            if (! $this->repository instanceof StatefulIdempotencyRepository
+                || ! $this->repository->complete($cacheKey, $owner, StoredResponse::capture($response, $fingerprint, $this->persistedHeaders(), $this->flash($request)), $ttl)) {
+                throw new RuntimeException('The idempotency operation no longer owns its execution record.');
+            }
+        } catch (Throwable $e) {
+            // Keep the marker on storage failure: a retry must not repeat an
+            // already executed effect simply because its response was not saved.
+            $this->reportStorageFailure('put', $e, $request, $key);
+        }
+    }
+
+    protected function cancelOwnedState(string $cacheKey, ?string $owner, Request $request, string $key): void
+    {
+        if ($owner === null || ! $this->repository instanceof StatefulIdempotencyRepository) {
+            return;
+        }
+        try {
+            if (! $this->repository->cancel($cacheKey, $owner)) {
+                throw new RuntimeException('The idempotency operation no longer owns its execution record.');
+            }
+        } catch (Throwable $e) {
+            $this->reportStorageFailure('cancel', $e, $request, $key);
         }
     }
 
@@ -209,7 +292,7 @@ class EnsureIdempotency
     }
 
     /**
-     * @param  'put'|'release'  $operation
+     * @param  'put'|'release'|'cancel'  $operation
      */
     protected function reportStorageFailure(string $operation, Throwable $e, Request $request, string $key): void
     {
@@ -315,13 +398,27 @@ class EnsureIdempotency
 
     protected function cacheKey(Request $request, string $key): string
     {
-        $parts = ['k:' . hash('sha256', $key)];
+        $resolver = $this->config('scope_resolver');
+        if ($resolver !== null && ! is_callable($resolver)) {
+            throw new InvalidArgumentException('idempotency.scope_resolver must be callable or null.');
+        }
+        $scope = $resolver === null ? null : $resolver($request);
+        if ($scope !== null && ! is_string($scope) && ! is_int($scope)) {
+            throw new InvalidArgumentException('The idempotency scope resolver must return a string, integer or null.');
+        }
+        $parts = ['format2', $request->getSchemeAndHttpHost(), $scope, 'k:' . hash('sha256', $key)];
 
         if ($this->config('scope_by_user', true) && ($user = $request->user()) !== null) {
             $parts[] = 'u:' . $user::class . ':' . $user->getAuthIdentifier();
         }
 
-        return hash('sha256', implode('|', $parts));
+        return hash('sha256', serialize($parts));
+    }
+
+    /** Resolve a storage key for trusted operational tooling and custom repositories. */
+    public function storageKeyFor(Request $request, string $key): string
+    {
+        return $this->cacheKey($request, $key);
     }
 
     protected function fingerprint(Request $request): string

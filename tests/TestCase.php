@@ -5,11 +5,13 @@ namespace Webrek\Idempotency\Tests;
 use Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse;
 use Illuminate\Cookie\Middleware\EncryptCookies;
 use Illuminate\Foundation\Http\Middleware\VerifyCsrfToken;
+use Illuminate\Http\Request;
 use Illuminate\Routing\Middleware\SubstituteBindings;
 use Illuminate\Routing\Router;
 use Illuminate\Session\Middleware\StartSession;
 use Illuminate\View\Middleware\ShareErrorsFromSession;
 use Orchestra\Testbench\TestCase as Orchestra;
+use Webrek\Idempotency\Http\Middleware\EnsureIdempotency;
 use Webrek\Idempotency\IdempotencyServiceProvider;
 use Webrek\Idempotency\Tests\Support\Counter;
 
@@ -38,12 +40,12 @@ abstract class TestCase extends Orchestra
     }
 
     /**
-     * The cache key the middleware derives for an unscoped idempotency key,
-     * mirroring `EnsureIdempotency::cacheKey()`.
+     * Resolve the middleware's guest key for the local test origin.
      */
     protected function cacheKeyFor(string $key): string
     {
-        return hash('sha256', 'k:' . hash('sha256', $key));
+        return $this->app->make(EnsureIdempotency::class)
+            ->storageKeyFor(Request::create('http://localhost'), $key);
     }
 
     /**

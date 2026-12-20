@@ -81,11 +81,11 @@ return [
     | Lock timeout (seconds)
     |--------------------------------------------------------------------------
     |
-    | Upper bound a single request may hold its key's lock. It must outlast your
-    | slowest guarded request, but stay short enough that a crashed worker frees
-    | the key for a legitimate retry instead of wedging it. A request that runs
-    | longer than this may be executed twice by a concurrent retry; size it
-    | above your slowest guarded request.
+    | Upper bound a request may hold its key's lock. The default repository also
+    | persists ownership without automatic expiry, so an expired request lock
+    | does not permit a second execution. Reconcile abandoned ownership before
+    | explicitly cancelling it. Legacy custom repositories without the stateful
+    | extension still need this timeout to outlast their slowest request.
     |
     */
 
@@ -115,6 +115,11 @@ return [
     */
 
     'scope_by_user' => true,
+
+    // Optional callable (Request $request): string|int|null. Return an opaque
+    // tenant identifier from trusted application context. Origin is always part
+    // of the key; a tenant selected outside the URL needs this extra scope.
+    'scope_resolver' => null,
 
     /*
     |--------------------------------------------------------------------------
